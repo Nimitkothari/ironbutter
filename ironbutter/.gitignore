@@ -22,8 +22,13 @@ ENV/
 # Logs and results
 *.log
 *.csv
-backtest_*.csv
-backtest_*.log
+# But allow backtest results for comparison
+!backtest_no_llm.csv
+!backtest_results.csv
+!backtest_strict.csv
+!backtest_avoid.csv
+!backtest_strict.log
+!backtest_comparison.log
 
 # OS
 .DS_Store
