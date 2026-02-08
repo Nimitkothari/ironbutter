@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-9:20 AM Credit Spread Strategy Script
-======================================
+9:20 AM Credit Spread Strategy Script - ENHANCED VERSION
+========================================================
 Executes a single credit spread at 9:20 AM on NIFTY based on gap direction.
 
 Strategy:
@@ -9,10 +9,19 @@ Strategy:
   - Gap DOWN (<-50 pts): Call Credit Spread (Sell ATM CE + Buy OTM CE) - expects bounce
   - Flat (within ±50):  Put Credit Spread (default, slight bullish bias)
 
+Enhanced Filters (for better Net P&L >80% of Gross):
+  - Skip extreme gaps (>200 pts)
+  - Minimum credit filter (≥45 pts)
+  - Credit/risk ratio filter (≥28%)
+  - Early profit taking (60% of max profit)
+  - Tighter stop loss (35% of max loss)
+
 Benefits:
   - Works with ~₹55K capital
   - Capped maximum loss
   - Adapts to market conditions ("fade the gap")
+  - Higher quality trades only
+  - Better risk/reward ratio
 
 Usage:
     python3 straddle_920.py          # Execute spread
@@ -58,10 +67,16 @@ KITE_ACCESS_TOKEN = os.getenv('KITE_ACCESS_TOKEN')
 # Trading parameters
 TRADING_SYMBOL = os.getenv('TRADING_SYMBOL', 'NIFTY')
 QUANTITY = int(os.getenv('QUANTITY', 65))  # 1 lot of Nifty = 65
-STOP_LOSS_PERCENT = float(os.getenv('STOP_LOSS_PERCENT', 50))  # 50% of max loss
+STOP_LOSS_PERCENT = float(os.getenv('STOP_LOSS_PERCENT', 35))  # Enhanced: 35% of max loss (tighter)
 
 # Gap threshold for spread selection (in points)
 GAP_THRESHOLD = int(os.getenv('GAP_THRESHOLD', 50))
+
+# Enhanced Filters (for better Net P&L >80% of Gross)
+MAX_GAP = int(os.getenv('MAX_GAP', 200))  # Skip extreme gaps (>200 pts)
+MIN_CREDIT_THRESHOLD = int(os.getenv('MIN_CREDIT', 45))  # Minimum credit to take trade
+MIN_CREDIT_TO_RISK_RATIO = float(os.getenv('MIN_CREDIT_RATIO', 0.28))  # Credit must be ≥28% of max risk
+EARLY_PROFIT_PERCENT = float(os.getenv('EARLY_PROFIT', 60))  # Take profit at 60% of max profit
 
 # Exit time in IST - converted to UTC for VM (IST = UTC + 5:30)
 EXIT_TIME_IST_STR = os.getenv('EXIT_TIME', '15:15')
@@ -267,6 +282,20 @@ def execute_credit_spread():
         # Determine spread type based on gap
         spread_type, gap, gap_percent = determine_spread_type(current_price, previous_close)
         
+        # ENHANCED FILTER 1: Extreme Gap Filter
+        if abs(gap) > MAX_GAP:
+            logger.info(f"⏸️ SKIPPING TRADE: Extreme gap ({gap:.1f} pts > {MAX_GAP} pts)")
+            if TELEGRAM_AVAILABLE:
+                gap_direction = "UP" if gap > 0 else "DOWN"
+                notify_no_trade(
+                    f"⏸️ Trade Skipped: Extreme Gap\n\n"
+                    f"Gap {gap_direction}: {abs(gap):.0f} points\n"
+                    f"Threshold: {MAX_GAP} points\n\n"
+                    f"Strategy: Skip extreme gaps to avoid continuation moves.\n"
+                    f"These gaps often continue rather than reverse."
+                )
+            return None
+        
         # Calculate ATM strike
         atm_strike = get_atm_strike(current_price, TRADING_SYMBOL)
         logger.info(f"ATM Strike: {atm_strike}")
@@ -295,6 +324,42 @@ def execute_credit_spread():
         logger.info(f"Spread Credit: {spread_credit} per share")
         logger.info(f"Total Credit: ₹{total_credit:.0f}")
         logger.info(f"Max Loss: ₹{max_loss_total:.0f}")
+        
+        # ENHANCED FILTER 2: Minimum Credit Filter
+        if spread_credit < MIN_CREDIT_THRESHOLD:
+            logger.info(f"⏸️ SKIPPING TRADE: Low credit ({spread_credit:.1f} pts < {MIN_CREDIT_THRESHOLD} pts)")
+            if TELEGRAM_AVAILABLE:
+                notify_no_trade(
+                    f"⏸️ Trade Skipped: Low Credit\n\n"
+                    f"Credit: {spread_credit:.1f} points\n"
+                    f"Minimum: {MIN_CREDIT_THRESHOLD} points\n\n"
+                    f"Strategy: Only trade high-premium setups for better risk/reward.\n"
+                    f"Low credit trades have poor risk/reward ratios."
+                )
+            return None
+        
+        # ENHANCED FILTER 3: Credit/Risk Ratio Filter
+        credit_to_risk_ratio = spread_credit / HEDGE_DISTANCE
+        if credit_to_risk_ratio < MIN_CREDIT_TO_RISK_RATIO:
+            logger.info(
+                f"⏸️ SKIPPING TRADE: Low credit/risk ratio "
+                f"({credit_to_risk_ratio:.2%} < {MIN_CREDIT_TO_RISK_RATIO:.0%})"
+            )
+            if TELEGRAM_AVAILABLE:
+                notify_no_trade(
+                    f"⏸️ Trade Skipped: Low Credit/Risk Ratio\n\n"
+                    f"Credit: {spread_credit:.1f} points\n"
+                    f"Risk: {HEDGE_DISTANCE} points\n"
+                    f"Ratio: {credit_to_risk_ratio:.1%}\n"
+                    f"Minimum: {MIN_CREDIT_TO_RISK_RATIO:.0%}\n\n"
+                    f"Strategy: Only trade favorable risk/reward setups.\n"
+                    f"Need adequate compensation for risk taken."
+                )
+            return None
+        
+        logger.info(f"✅ All enhanced filters passed")
+        logger.info(f"   Credit: {spread_credit:.1f} pts")
+        logger.info(f"   Credit/Risk Ratio: {credit_to_risk_ratio:.1%}")
         
         # Place orders - BUY hedge FIRST, then SELL
         logger.info("=" * 40)
@@ -416,6 +481,8 @@ def execute_credit_spread():
             "entry_spread_credit": spread_credit,
             "total_credit": total_credit,
             "max_loss": max_loss_total,
+            "max_profit": total_credit,  # Max profit = credit received
+            "early_profit_target": total_credit * (EARLY_PROFIT_PERCENT / 100),  # 60% of max profit
             
             "quantity": QUANTITY,
             "status": "OPEN"
@@ -433,8 +500,9 @@ def execute_credit_spread():
         if TELEGRAM_AVAILABLE:
             spread_name = "Put Credit Spread" if spread_type == 'PUT' else "Call Credit Spread"
             gap_direction = "UP" if gap > 0 else "DOWN" if gap < 0 else "FLAT"
+            credit_ratio = spread_credit / HEDGE_DISTANCE
             message = (
-                f"📊 <b>{spread_name} OPENED</b>\n\n"
+                f"✅ <b>{spread_name} OPENED</b> (Enhanced Strategy)\n\n"
                 f"📅 {datetime.now().strftime('%d %b %Y')}\n"
                 f"⏰ {datetime.now().strftime('%H:%M:%S')} IST\n\n"
                 f"📈 <b>Gap:</b> {gap_direction} {abs(gap):.0f} pts ({gap_percent:+.2f}%)\n"
@@ -443,8 +511,11 @@ def execute_credit_spread():
                 f"<b>Legs:</b>\n"
                 f"  • Sell {atm_strike} {spread_type[0]}E @ ₹{atm_fill_price:.1f}\n"
                 f"  • Buy {otm_strike} {spread_type[0]}E @ ₹{otm_fill_price:.1f}\n\n"
-                f"💰 <b>Credit:</b> ₹{total_credit:,.0f}\n"
+                f"💰 <b>Credit:</b> ₹{total_credit:,.0f} ({spread_credit:.1f} pts)\n"
+                f"📊 <b>Credit/Risk:</b> {credit_ratio:.1%}\n"
                 f"🛡️ <b>Max Loss:</b> ₹{max_loss_total:,.0f}\n"
+                f"🎯 <b>Early Profit:</b> ₹{total_credit * (EARLY_PROFIT_PERCENT / 100):,.0f} ({EARLY_PROFIT_PERCENT}%)\n"
+                f"🛑 <b>Stop Loss:</b> ₹{max_loss_total * (STOP_LOSS_PERCENT / 100):,.0f} ({STOP_LOSS_PERCENT}%)\n"
                 f"📦 <b>Qty:</b> {QUANTITY}"
             )
             send_telegram_message(message)
@@ -515,18 +586,25 @@ def monitor_and_exit():
         
         max_loss = position.get('max_loss', float('inf'))
         stop_loss_threshold = max_loss * (STOP_LOSS_PERCENT / 100)
+        max_profit = position.get('max_profit', total_credit)
+        early_profit_target = position.get('early_profit_target', max_profit * (EARLY_PROFIT_PERCENT / 100))
         
         logger.info(f"Entry Credit: {entry_credit:.2f}, Current Spread: {current_spread:.2f}")
         logger.info(f"Unrealized P&L: ₹{unrealized_pnl:.0f} ({pnl_percent:.1f}%)")
-        logger.info(f"Stop Loss: ₹{stop_loss_threshold:.0f} (50% of max loss ₹{max_loss:.0f})")
+        logger.info(f"Stop Loss: ₹{stop_loss_threshold:.0f} ({STOP_LOSS_PERCENT}% of max loss ₹{max_loss:.0f})")
+        logger.info(f"Early Profit Target: ₹{early_profit_target:.0f} ({EARLY_PROFIT_PERCENT}% of max profit ₹{max_profit:.0f})")
         
         now = datetime.now().time()
         should_exit = False
         exit_reason = ""
         
-        if unrealized_pnl <= -stop_loss_threshold:
+        # ENHANCED: Early Profit Taking
+        if unrealized_pnl >= early_profit_target:
             should_exit = True
-            exit_reason = f"STOP LOSS - Lost ₹{abs(unrealized_pnl):.0f} (threshold: ₹{stop_loss_threshold:.0f})"
+            exit_reason = f"EARLY PROFIT - ₹{unrealized_pnl:.0f} (target: ₹{early_profit_target:.0f}, {EARLY_PROFIT_PERCENT}% of max)"
+        elif unrealized_pnl <= -stop_loss_threshold:
+            should_exit = True
+            exit_reason = f"STOP LOSS - Lost ₹{abs(unrealized_pnl):.0f} (threshold: ₹{stop_loss_threshold:.0f}, {STOP_LOSS_PERCENT}% of max)"
         elif now >= EXIT_TIME:
             should_exit = True
             exit_reason = f"TIME EXIT - {EXIT_TIME_IST_STR} IST"
@@ -588,13 +666,14 @@ def monitor_and_exit():
             if TELEGRAM_AVAILABLE:
                 pnl_emoji = "📈" if final_pnl > 0 else "📉" if final_pnl < 0 else "➖"
                 spread_type = position.get('spread_type', 'UNKNOWN')
+                exit_emoji = "✅" if "EARLY PROFIT" in exit_reason else "🛑" if "STOP LOSS" in exit_reason else "⏰"
                 message = (
-                    f"{pnl_emoji} <b>{spread_type} Credit Spread CLOSED</b>\n\n"
+                    f"{exit_emoji} <b>{spread_type} Credit Spread CLOSED</b>\n\n"
                     f"📅 {datetime.now().strftime('%d %b %Y')}\n"
                     f"⏰ {datetime.now().strftime('%H:%M:%S')} IST\n\n"
                     f"🚪 <b>Exit Reason:</b> {exit_reason}\n\n"
                     f"💵 <b>Entry Credit:</b> ₹{position['total_credit']:,.0f}\n"
-                    f"💰 <b>P&L:</b> ₹{final_pnl:,.0f}\n\n"
+                    f"{pnl_emoji} <b>P&L:</b> ₹{final_pnl:,.0f}\n\n"
                     f"📍 ATM: ₹{position['entry_atm_price']:.1f} → ₹{current['atm']:.1f}\n"
                     f"📍 OTM: ₹{position['entry_otm_price']:.1f} → ₹{current['otm']:.1f}"
                 )

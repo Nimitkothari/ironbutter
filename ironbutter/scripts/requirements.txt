@@ -23,4 +23,3 @@ pandas>=2.0.0
 # LLM Market Analyzer (optional - for llm_market_analyzer.py)
 openai>=1.0.0
 requests>=2.31.0
-
